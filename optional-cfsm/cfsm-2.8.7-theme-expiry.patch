@@ -1,0 +1,148 @@
+diff --git a/src/handlers/themeExpiry.js b/src/handlers/themeExpiry.js
+new file mode 100644
+index 0000000..3bf224a
+--- /dev/null
++++ b/src/handlers/themeExpiry.js
+@@ -0,0 +1,37 @@
++import {
++  AppError, createBadRequestResponse, createErrorResponse, createSuccessResponse
++} from '../utils/errors.js';
++
++function validDate(date) {
++  if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
++  const time = Date.parse(date + 'T00:00:00Z');
++  return Number.isFinite(time) && time > 0 && new Date(time).toISOString().slice(0, 10) === date;
++}
++
++// Called only after the normal Worker authentication and Turnstile gates in src/index.js.
++// Same-origin, single-field, compare-and-set. Never accept a replacement server object.
++export async function handleThemeExpiry(request, db, clearServersListCache) {
++  if (request.headers.get('Origin') !== new URL(request.url).origin ||
++      !/^application\/json(?:\s*;|$)/i.test(request.headers.get('Content-Type') || '')) {
++    return createBadRequestResponse('sameOriginJsonRequired');
++  }
++  const data = await request.json().catch(() => null);
++  if (!data || typeof data !== 'object' || Array.isArray(data) || Object.keys(data).length !== 3) {
++    return createBadRequestResponse('invalidExpiryPayload');
++  }
++  const { id, expected_expire_date: expected, expire_date: next } = data;
++  if (typeof id !== 'string' ||
++      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ||
++      !validDate(next) || !validDate(expected) || next === expected) {
++    return createBadRequestResponse('invalidExpiryPayload');
++  }
++  const updated = await db.prepare(
++    'UPDATE servers SET expire_date = ? WHERE id = ? AND expire_date = ? RETURNING id, expire_date'
++  ).bind(next, id, expected).first();
++  if (!updated) return createErrorResponse(new AppError('expiryChanged', 412), false);
++  clearServersListCache();
++  return createSuccessResponse(
++    { success: true, id: updated.id, expire_date: updated.expire_date },
++    { 'Cache-Control': 'no-store' },
++  );
++}
+diff --git a/src/index.js b/src/index.js
+index 2b921d2..51f25c1 100644
+--- a/src/index.js
++++ b/src/index.js
+@@ -9,7 +9,8 @@ import { handleTheme } from './handlers/theme.js';
+ import { isValidThemeOptions, loadSettings, loadSiteSettings, loadAppearanceOptions, normalizeFrontendWsTimeoutMinutes, normalizeLongHistoryPoints, saveThemeOptions, setDebug, debug } from './utils/settings.js';
+ import { omitNullLossProbeFields } from './handlers/dashboard.js';
+ import { checkAuth, hasAppPasswordAccess, simpleAuthResponse } from './middleware/auth.js';
+-import { getServerDetail, getMetricsHistoryCache, setMetricsHistoryCache, getCacheDuration } from './utils/cache.js';
++import { handleThemeExpiry } from './handlers/themeExpiry.js';
++import { clearServersListCache, getServerDetail, getMetricsHistoryCache, setMetricsHistoryCache, getCacheDuration } from './utils/cache.js';
+ import { AppError, createSuccessResponse, createUnauthorizedResponse, createBadRequestResponse, createNotFoundResponse, createErrorResponse } from './utils/errors.js';
+ import { verifyTurnstileToken } from './utils/common.js';
+ import { getCorsAllowedOrigins, createOptionsResponse, applyCors } from './utils/cors.js';
+@@ -228,7 +229,7 @@ export default {
+     ];
+ 
+     const isApiRequest = path.startsWith('/api/') || path.startsWith('/admin/api');
+-    if (path === '/api/config' || path === '/api/theme_options' || path === '/clearHistory') {
++    if (path === '/api/config' || path === '/api/theme_options' || path === '/api/theme_expiry' || path === '/clearHistory') {
+       await initDatabase(env.DB);
+     }
+ 
+@@ -324,6 +325,7 @@ export default {
+           } : {}),
+           is_public: sys.is_public === 'true',
+           authorization: isLoggedIn,
++          theme_expiry_update: isLoggedIn,
+           turnstile_enabled: turnstileEnabled,
+           turnstile_login_enabled: turnstileEnabled || turnstileLoginEnabled,
+           turnstile_site_key: sys.turnstile_site_key || '',
+@@ -367,6 +369,11 @@ export default {
+           'X-CFSM-Theme-Source': themeResult.cached ? 'cache' : 'raw'
+         })
+       }},
++      { method: 'POST', path: '/api/theme_expiry', handler: async () => {
++        await ensureSiteSettings();
++        if (!await checkAuth(request, env, sys)) return simpleAuthResponse();
++        return handleThemeExpiry(request, env.DB, clearServersListCache);
++      }},
+       { method: 'POST', path: '/api/theme_options', handler: async () => {
+         await ensureSiteSettings();
+         if (!await checkAuth(request, env, sys)) {
+diff --git a/test/theme-expiry.test.js b/test/theme-expiry.test.js
+new file mode 100644
+index 0000000..2e3b3bc
+--- /dev/null
++++ b/test/theme-expiry.test.js
+@@ -0,0 +1,56 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { DatabaseSync } from 'node:sqlite';
++import { readFileSync } from 'node:fs';
++import { handleThemeExpiry } from '../src/handlers/themeExpiry.js';
++
++const id = '00000000-0000-4000-8000-000000000001';
++const other = '00000000-0000-4000-8000-000000000002';
++const before = '2028-02-28';
++const body = { id, expected_expire_date: before, expire_date: '2028-02-29' };
++const origin = 'https://local.test';
++function fixture() {
++  const sqlite = new DatabaseSync(':memory:');
++  sqlite.exec('CREATE TABLE servers (id TEXT PRIMARY KEY, expire_date TEXT, note TEXT, price TEXT)');
++  for (const uuid of [id, other]) {
++    sqlite.prepare('INSERT INTO servers VALUES (?, ?, ?, ?)').run(uuid, before, 'notes', '23.45');
++  }
++  const db = { prepare: sql => ({ bind: (...params) => ({ first: () => sqlite.prepare(sql).get(...params) }) }) };
++  let clears = 0;
++  const invoke = (value, from = origin) => handleThemeExpiry(new Request(origin + '/api/theme_expiry', {
++    method: 'POST', headers: { Origin: from, 'Content-Type': 'application/json' },
++    body: JSON.stringify(value),
++  }), db, () => { clears += 1; });
++  const load = key => sqlite.prepare('SELECT * FROM servers WHERE id = ?').get(key);
++  return { invoke, load, clears: () => clears };
++}
++
++test('route checks existing CFSM admin authentication before calling the handler', () => {
++  const entry = readFileSync(new URL('../src/index.js', import.meta.url), 'utf8');
++  assert.match(entry, /path: '\/api\/theme_expiry'[\s\S]{0,120}if \(!await checkAuth\(request, env, sys\)\) return simpleAuthResponse\(\);\s*return handleThemeExpiry\(/);
++  const bypass = entry.slice(entry.indexOf('const bypassTurnstilePaths'), entry.indexOf('const isApiRequest'));
++  assert.ok(!bypass.includes('theme_expiry'));
++});
++
++test('updates a single field on exactly one node, clears cached reads and rejects stale writes', async () => {
++  const f = fixture();
++  const res = await f.invoke(body);
++  assert.equal(res.status, 200);
++  assert.deepEqual(await res.json(), {success: true, id, expire_date: body.expire_date});
++  assert.deepEqual({...f.load(id)}, {id, expire_date: body.expire_date, note: 'notes', price: '23.45'});
++  assert.equal(f.load(other).expire_date, before);
++  assert.equal((await f.invoke(body)).status, 412);
++  assert.equal(f.clears(), 1);
++});
++
++test('rejects invalid dates, unrelated fields, foreign origins and unknown node IDs', async () => {
++  const f = fixture();
++  for (const b of [{...body, expire_date: '2029-02-29'}, {...body, id: 'bad'},
++                   {...body, note: 'no'}, {...body, expire_date: before}]) {
++    assert.equal((await f.invoke(b)).status, 400);
++  }
++  assert.equal((await f.invoke(body, 'https://other.test')).status, 400);
++  assert.equal((await f.invoke({...body, id: id.replace(/1$/, '9')})).status, 412);
++  assert.equal(f.load(id).expire_date, before);
++  assert.equal(f.clears(), 0);
++});
